@@ -1,0 +1,36 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: checkout_legacy_alerts
+    folder: Checkout
+    interval: 10s
+    rules:
+      - uid: legacy-pod-p99-noisy
+        title: "Legacy: Any Pod p99 > 400ms (Noisy)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 120, to: 0 }
+            datasourceUid: prometheus
+            model:
+              expr: "max(checkout_pod_p99_seconds)"
+              refId: A
+          - refId: C
+            datasourceUid: "__expr__"
+            model:
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator:
+                    params: [0.4]
+                    type: gt
+              refId: C
+        noDataState: OK
+        execErrState: OK
+        for: 10s
+        annotations:
+          summary: "Legacy alert firing on any brief single-pod p99 spike."
+        labels:
+          severity: page
+          team: checkout
