@@ -65,6 +65,19 @@
           "legendFormat": "{{pod}} 5xx/s"
         }
       ]
+    },
+    {
+      "id": 5,
+      "type": "logs",
+      "title": "Checkout Error Logs (Legacy - Broad Unfiltered Regex Scan)",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "datasource": { "type": "loki", "uid": "loki" },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "{env=\"prod-sim\"} |~ \".*(timeout|error|pause).*\""
+        }
+      ]
     }
   ]
 }

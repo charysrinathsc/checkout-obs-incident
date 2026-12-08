@@ -4,6 +4,7 @@ import os
 import random
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -24,22 +25,27 @@ state = {
     "db_pool_wait_ms": {p: 2.0 for p in PODS},
     "reconciler_active": 0,
     "reconciler_conns": 0,
+    # On-demand scenario override: ("auto" | "normal" | "gc_blip" | "pool_outage" | "overlap")
+    "override_mode": "auto",
+    "override_until": 0.0,
 }
 
 
-def push_loki(service: str, pod: str, level: str, payload: dict):
-    ts_ns = str(int(time.time() * 1e9))
+def push_loki_batch(entries: list[tuple[str, str, str, dict]]):
+    if not entries:
+        return
+    base_ns = int(time.time() * 1e9)
+    streams_map: dict[tuple[str, str, str], list[list[str]]] = {}
+    for idx, (service, pod, level, payload) in enumerate(entries):
+        key = (service, pod, level)
+        streams_map.setdefault(key, []).append([str(base_ns + idx * 1000), json.dumps(payload)])
     body = {
         "streams": [
             {
-                "stream": {
-                    "service": service,
-                    "pod": pod,
-                    "level": level,
-                    "env": "prod-sim",
-                },
-                "values": [[ts_ns, json.dumps(payload)]],
+                "stream": {"service": s, "pod": p, "level": lvl, "env": "prod-sim"},
+                "values": vals,
             }
+            for (s, p, lvl), vals in streams_map.items()
         ]
     }
     req = urllib.request.Request(
@@ -63,6 +69,34 @@ def observe_latency(pod: str, val: float):
     state["req_sum"][pod] += val
 
 
+def active_scenario(elapsed: float) -> tuple[str, bool, bool, bool]:
+    now = time.time()
+    with lock:
+        mode = state["override_mode"]
+        until = state["override_until"]
+        if mode != "auto" and until > 0 and now >= until:
+            state["override_mode"] = "auto"
+            state["override_until"] = 0.0
+            mode = "auto"
+
+    if mode == "normal":
+        return ("normal", False, False, False)
+    if mode == "gc_blip":
+        return ("gc_blip", False, True, False)
+    if mode == "pool_outage":
+        return ("pool_outage", True, False, False)
+    if mode == "overlap":
+        return ("overlap", True, True, True)
+
+    # Default automatic cycle:
+    # - Every 90s, batch-reconciler runs for 35s and saturates DB pool.
+    # - Every 150s, checkout-b hits a 10s transient GC blip.
+    cycle_pos = elapsed % 90.0
+    reconciler_on = 25.0 <= cycle_pos <= 60.0
+    gc_blip = 135.0 <= (elapsed % 150.0) <= 145.0
+    return ("auto", reconciler_on, gc_blip, False)
+
+
 def simulator_loop():
     rng = random.Random(42)
     start = time.time()
@@ -70,26 +104,22 @@ def simulator_loop():
     while True:
         tick += 1
         elapsed = time.time() - start
-        # Every 90s, batch-reconciler runs for 35s and consumes 16-18 of 20 DB pool slots.
-        cycle_pos = elapsed % 90.0
-        reconciler_on = 25.0 <= cycle_pos <= 60.0
+        mode_name, reconciler_on, gc_blip, surge = active_scenario(elapsed)
 
-        # Every 150s, pod checkout-b has a brief 10s GC pause (transient blip that shouldn't page).
-        gc_blip = (elapsed % 150.0) >= 135.0 and (elapsed % 150.0) <= 145.0
-
+        log_batch = []
         with lock:
             state["reconciler_active"] = 1 if reconciler_on else 0
-            state["reconciler_conns"] = 17 if reconciler_on else 1
+            state["reconciler_conns"] = 18 if (reconciler_on and surge) else (17 if reconciler_on else 1)
 
             for pod in PODS:
-                # Checkout-a receives 60% of traffic (realistic sticky imbalance)
-                n_reqs = 18 if pod == "checkout-a" else 6
+                # checkout-a receives 60% of traffic (realistic sticky imbalance)
+                base_reqs = 24 if surge else 18
+                n_reqs = base_reqs if pod == "checkout-a" else (8 if surge else 6)
                 samples = []
                 for _ in range(n_reqs):
-                    if reconciler_on and rng.random() < 0.28:
-                        # Tail spike from waiting on saturated DB pool
-                        lat = rng.uniform(0.95, 2.65)
-                        if lat > 2.2:
+                    if reconciler_on and rng.random() < (0.38 if surge else 0.28):
+                        lat = rng.uniform(0.95, 2.85)
+                        if lat > 2.1:
                             state["req_errors"][pod] += 1
                     elif gc_blip and pod == "checkout-b" and rng.random() < 0.35:
                         lat = rng.uniform(0.55, 0.90)
@@ -101,63 +131,96 @@ def simulator_loop():
                 samples.sort()
                 p99_idx = max(0, int(math.ceil(0.99 * len(samples))) - 1)
                 state["pod_fake_p99"][pod] = round(samples[p99_idx], 4)
-                state["pod_cpu"][pod] = round(rng.uniform(0.18, 0.34), 3)
+                state["pod_cpu"][pod] = round(rng.uniform(0.20, 0.36), 3)
                 state["db_pool_in_use"][pod] = (
-                    min(20, 17 + rng.randint(1, 3)) if reconciler_on else rng.randint(3, 6)
+                    min(20, 18 + rng.randint(1, 2)) if reconciler_on else rng.randint(3, 6)
                 )
                 state["db_pool_wait_ms"][pod] = (
-                    round(rng.uniform(420.0, 1650.0), 1) if reconciler_on else round(rng.uniform(1.0, 4.5), 1)
+                    round(rng.uniform(450.0, 1750.0), 1)
+                    if reconciler_on
+                    else round(rng.uniform(1.0, 4.5), 1)
                 )
 
-        if reconciler_on and tick % 2 == 0:
-            push_loki(
-                "batch-reconciler",
-                "reconciler-cron-0",
-                "warn",
-                {
-                    "msg": "holding_long_txn_on_shared_pool",
-                    "batch_size": 25000,
-                    "pool_checked_out": 17,
-                    "pool_max": 20,
-                },
-            )
-            push_loki(
-                "checkout-api",
-                "checkout-a",
-                "error",
-                {
-                    "msg": "db_pool_acquire_timeout",
-                    "route": "POST /v1/checkout/confirm",
-                    "wait_ms": int(state["db_pool_wait_ms"]["checkout-a"]),
-                    "pool_in_use": 20,
-                    "pool_max": 20,
-                    "status": 503,
-                },
-            )
-        elif gc_blip and tick % 3 == 0:
-            push_loki(
-                "checkout-api",
-                "checkout-b",
-                "warn",
-                {
-                    "msg": "brief_gc_pause_detected",
-                    "pause_ms": 180,
-                    "pool_in_use": 4,
-                },
-            )
-        elif tick % 6 == 0:
-            push_loki(
-                "checkout-api",
-                "checkout-a",
-                "info",
-                {
-                    "msg": "checkout_confirmed",
-                    "route": "POST /v1/checkout/confirm",
-                    "latency_ms": 62,
-                    "status": 200,
-                },
+            wait_a = int(state["db_pool_wait_ms"]["checkout-a"])
+
+        # Background high-volume debug/info chatter makes broad unindexed LogQL scans slower
+        for i in range(6):
+            log_batch.append(
+                (
+                    "catalog-cache",
+                    f"catalog-{i % 2}",
+                    "info",
+                    {
+                        "msg": "cache_refresh_ok",
+                        "sku_count": 4200,
+                        "duration_ms": 14 + i,
+                        "mode": mode_name,
+                    },
+                )
             )
 
+        if reconciler_on and tick % 2 == 0:
+            log_batch.append(
+                (
+                    "batch-reconciler",
+                    "reconciler-cron-0",
+                    "warn",
+                    {
+                        "msg": "holding_long_txn_on_shared_pool",
+                        "batch_size": 25000,
+                        "pool_checked_out": 17,
+                        "pool_max": 20,
+                        "mode": mode_name,
+                    },
+                )
+            )
+            log_batch.append(
+                (
+                    "checkout-api",
+                    "checkout-a",
+                    "error",
+                    {
+                        "msg": "db_pool_acquire_timeout",
+                        "route": "POST /v1/checkout/confirm",
+                        "wait_ms": wait_a,
+                        "pool_in_use": 20,
+                        "pool_max": 20,
+                        "status": 503,
+                        "mode": mode_name,
+                    },
+                )
+            )
+        if gc_blip and tick % 2 == 0:
+            log_batch.append(
+                (
+                    "checkout-api",
+                    "checkout-b",
+                    "warn",
+                    {
+                        "msg": "brief_gc_pause_detected",
+                        "pause_ms": 180,
+                        "pool_in_use": 4,
+                        "mode": mode_name,
+                    },
+                )
+            )
+        if not reconciler_on and tick % 4 == 0:
+            log_batch.append(
+                (
+                    "checkout-api",
+                    "checkout-a",
+                    "info",
+                    {
+                        "msg": "checkout_confirmed",
+                        "route": "POST /v1/checkout/confirm",
+                        "latency_ms": 62,
+                        "status": 200,
+                        "mode": mode_name,
+                    },
+                )
+            )
+
+        push_loki_batch(log_batch)
         time.sleep(2.0)
 
 
@@ -223,21 +286,56 @@ def render_metrics() -> str:
 
 
 class Handler(BaseHTTPRequestHandler):
+    def _send_json(self, code: int, payload: dict):
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
-        if self.path == "/metrics":
+        parsed = urllib.parse.urlparse(self.path)
+        if parsed.path == "/metrics":
             body = render_metrics().encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
-        elif self.path == "/health":
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"ok")
+        elif parsed.path == "/health":
+            self._send_json(200, {"status": "ok"})
+        elif parsed.path == "/status":
+            with lock:
+                rem = max(0, int(state["override_until"] - time.time())) if state["override_mode"] != "auto" else 0
+                self._send_json(
+                    200,
+                    {
+                        "mode": state["override_mode"],
+                        "override_remaining_sec": rem,
+                        "reconciler_active": state["reconciler_active"],
+                    },
+                )
+        elif parsed.path == "/trigger":
+            qs = urllib.parse.parse_qs(parsed.query)
+            mode = qs.get("mode", ["auto"])[0]
+            duration = int(qs.get("duration", ["45"])[0])
+            if mode not in ("auto", "normal", "gc_blip", "pool_outage", "overlap"):
+                self._send_json(
+                    400,
+                    {"error": "invalid mode", "allowed": ["auto", "normal", "gc_blip", "pool_outage", "overlap"]},
+                )
+                return
+            with lock:
+                state["override_mode"] = mode
+                state["override_until"] = (time.time() + duration) if mode != "auto" else 0.0
+            self._send_json(200, {"mode": mode, "duration_sec": duration if mode != "auto" else 0})
         else:
             self.send_response(404)
             self.end_headers()
+
+    def do_POST(self):
+        self.do_GET()
 
     def log_message(self, format, *args):
         return
